@@ -26,18 +26,28 @@ Downloads/   invoice.pdf  movie.mp4  Screenshot.png  app.dmg  photo.jpg  ...
 
 ```
 Downloads/
-├── Documents/
-│   ├── Invoices & Receipts/
-│   ├── Contracts & Agreements/
-│   ├── Resumes & CVs/
-│   └── Other Documents/
-├── Images/   (Screenshots/ · Photos/)
-├── Videos/   Audio/   Installers/   Archives/   Misc/
+├── 2026-08/
+│   ├── Documents/
+│   │   ├── Invoices & Receipts/
+│   │   ├── Contracts & Agreements/
+│   │   ├── Resumes & CVs/
+│   │   └── Other Documents/
+│   ├── Images/   (Screenshots/ · Photos/)
+│   └── Videos/   Audio/   Installers/   Archives/   Misc/
+├── 2026-07/
+│   └── ... same shape ...
+└── 2026-06/
+    └── ... same shape ...
 ```
 
-Your **Desktop** gets the same treatment, but screenshots and images are filed
-into month folders (e.g. `Screenshots/2026-06/`), and brand-new files are left
-alone for a few hours so they don't disappear while you're using them.
+**Month first, then type.** Each month gets its own folder, and inside it the
+same category folders — so "that contract from July" is two clicks away, and an
+old month can be reviewed or deleted as a single unit.
+
+Your **Desktop** gets the same treatment, except brand-new files are left alone
+for a few hours so they don't disappear while you're using them.
+
+Folders you created yourself are never moved — only loose files are filed.
 
 ---
 
@@ -130,15 +140,15 @@ tidy --sweep
 ## Organizing your Desktop too
 
 The Desktop is where macOS dumps every screenshot, so it fills up fast. This
-tool files Desktop **screenshots and images** into month folders like
-`Screenshots/2026-06/` — real folders, not just a temporary view.
+tool files Desktop files into the same `2026-08/<type>/` month folders as
+Downloads — real folders, not just a temporary view.
 
 Two things keep it from being annoying:
 
-- **Recent files are left alone** for a few hours, so a file you just saved
+- **Recent files are left alone** for six hours, so a file you just saved
   doesn't vanish while you're working with it.
-- **Documents and folders you parked on the Desktop are left in place** — only
-  screenshots/images are moved by default.
+- **Folders you parked on the Desktop are left in place** — the tool only ever
+  moves loose files, never your own folders.
 
 To change any of this (turn date folders on/off, include more file types,
 adjust the delay), edit `config.py` — see *Customize* below.
@@ -164,15 +174,28 @@ recently) are protected and won't be picked. Want a file back?
 
 ## How files are organized by date
 
-Files sit **flat** inside their category folder (e.g. all photos in
-`Images/Photos/`) — simplest to browse and to bulk-delete. To see them in date
-order, set the Finder window to **Sort By → Date Created** (the tool preserves
-each file's real date, so this is always accurate).
+The **date folder comes first**, the category folder inside it:
+`Downloads/2026-08/Documents/Invoices & Receipts/acme.pdf`. The date used is
+the file's real creation date, not the day it was sorted.
 
-Prefer month folders for some types (e.g. screenshots)? Add the group to
-`DATE_BUCKET_GROUPS` in `config.py` (e.g. `{"Images"}`), then run
-`tidy --rebucket` to reorganize. Leave it empty (the default) to keep
-everything flat.
+Two knobs in `config.py` control this:
+
+- `LAYOUT` — `"date-first"` (the default, above) or `"type-first"`
+  (`Downloads/Documents/Invoices & Receipts/…`, with no date folders).
+- `date_buckets` on each watched folder — how coarse the date folder is:
+  `"yearly"` (`2026`), `"monthly"` (`2026-08`, the default), `"weekly"`
+  (`2026-W34`) or `"daily"` (`2026-08-20`).
+
+After changing either, run `tidy --rebucket` to move already-filed files into
+the new shape. Add `--dry-run` first to see the plan without moving anything:
+
+```bash
+tidy --rebucket --dry-run     # preview
+tidy --rebucket               # apply
+```
+
+It's idempotent — running it twice moves nothing the second time — and it only
+ever touches folders the tool itself created, never your own.
 
 ---
 

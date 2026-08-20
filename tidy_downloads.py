@@ -7,6 +7,7 @@ LaunchAgent does). The other modes are for one-off, manual use from Terminal:
 
     tidy                       # watch Downloads + Desktop (foreground)
     tidy --sweep               # organize files already sitting in the folders
+    tidy --rebucket            # re-file everything to match the current layout
     tidy --dry-run             # show what would happen, move nothing
     tidy --once PATH           # print where a single file would go
     tidy --cleanup             # show old/junk files (changes nothing)
@@ -74,6 +75,32 @@ def created_time(path: Path) -> datetime:
     return datetime.fromtimestamp(ts)
 
 
+def is_managed_top(name: str) -> bool:
+    """True if a top-level folder name is one we create — a category folder
+    (type-first layout) or a date folder (date-first layout). Anything else at
+    the top level is the user's own folder and is never touched."""
+    return name in config.MANAGED_TOP_LEVEL or bool(config.MANAGED_DATE_DIR_RE.match(name))
+
+
+def managed_roots(watched_root: Path) -> list[Path]:
+    """The top-level folders under `watched_root` that we own, in either
+    layout. Used by --rebucket / --repair-dates so they can find already-filed
+    files without ever walking into the user's own project folders."""
+    roots: list[Path] = []
+    try:
+        entries = sorted(watched_root.iterdir())
+    except OSError:
+        return roots
+    for entry in entries:
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        if entry.suffix.lower() in config.BUNDLE_EXTENSIONS:
+            continue
+        if is_managed_top(entry.name):
+            roots.append(entry)
+    return roots
+
+
 def should_process(path: Path, watched_root: Path) -> bool:
     """Filter out things we must never touch: hidden files, the log, our own
     managed folders, and directories that aren't bundles.
@@ -93,8 +120,8 @@ def should_process(path: Path, watched_root: Path) -> bool:
         rel_first = rpath.relative_to(root).parts[0]
     except (ValueError, IndexError):
         return False  # not directly under the watched folder -> ignore
-    if rel_first in config.MANAGED_TOP_LEVEL:
-        return False  # our own category folders (including our own moves)
+    if is_managed_top(rel_first):
+        return False  # our own category/date folders (including our own moves)
     if path.is_dir() and path.suffix.lower() not in config.BUNDLE_EXTENSIONS:
         return False
     return True
@@ -182,17 +209,27 @@ def passes_move_delay(path: Path, folder_cfg: dict, force: bool) -> bool:
     return True
 
 
+def bucket_name(path: Path, buckets: str) -> str | None:
+    """The date folder name for this file, or None if bucketing is off."""
+    fmt = config.DATE_BUCKET_FORMATS.get(buckets or "none")
+    if not fmt:
+        return None
+    return created_time(path).strftime(fmt)
+
+
 def destination_dir(watched_root: Path, key: str, path: Path, folder_cfg: dict) -> Path:
-    base = watched_root / config.CATEGORIES[key]["path"]
-    buckets = folder_cfg.get("date_buckets", "none")
-    group = config.CATEGORIES[key]["group"]
-    # Only the configured groups (e.g. Images) get month/week sub-folders;
-    # everything else stays flat in its category folder.
-    if buckets != "none" and group in config.DATE_BUCKET_GROUPS:
-        if buckets == "monthly":
-            base = base / created_time(path).strftime("%Y-%m")
-        elif buckets == "weekly":
-            base = base / created_time(path).strftime("%Y-W%V")
+    leaf = config.CATEGORIES[key]["path"]
+    name = bucket_name(path, folder_cfg.get("date_buckets", "none"))
+
+    if config.LAYOUT == "date-first":
+        # Date on the outside, category inside it: 2026-08/Documents/Invoices…
+        return watched_root / name / leaf if name else watched_root / leaf
+
+    # type-first: category on the outside, and only the configured groups
+    # (e.g. Images) get a date sub-folder; everything else stays flat.
+    base = watched_root / leaf
+    if name and config.CATEGORIES[key]["group"] in config.DATE_BUCKET_GROUPS:
+        base = base / name
     return base
 
 
@@ -354,10 +391,7 @@ def run_repair_dates(folders: list[dict]) -> None:
     dirs_fixed = 0
     for folder_cfg in folders:
         root = folder_cfg["path"]
-        for top in config.MANAGED_TOP_LEVEL:
-            base = root / top
-            if not base.exists():
-                continue
+        for base in managed_roots(root):
             # Walk bottom-up so each folder's "Date Added" can be set to the
             # newest of its contents. Folders we create during sorting are born
             # "today", so without this a 2025-08 bucket shows under Today.
@@ -409,15 +443,13 @@ def _iter_managed_items(leaf: Path):
 
 
 def _remove_empty_dirs(root: Path) -> None:
-    """Remove now-empty sub-folders under our managed folders (e.g. month
-    folders emptied by flattening). Leaves the top-level managed folders."""
-    for top in config.MANAGED_TOP_LEVEL:
-        base = root / top
-        if not base.exists():
-            continue
+    """Remove folders we own that a layout change left empty — including the
+    now-redundant top-level category folders after a switch to date-first.
+    Only ever descends into our own folders, never the user's."""
+    for base in managed_roots(root):
         for dirpath, _dirnames, _filenames in os.walk(base, topdown=False):
             dp = Path(dirpath)
-            if dp == base or dp.suffix.lower() in config.BUNDLE_EXTENSIONS:
+            if dp.suffix.lower() in config.BUNDLE_EXTENSIONS:
                 continue
             try:
                 remaining = [x for x in dp.iterdir() if x.name != ".DS_Store"]
@@ -429,41 +461,78 @@ def _remove_empty_dirs(root: Path) -> None:
                 pass
 
 
-def run_rebucket(folders: list[dict]) -> None:
-    """Reorganize already-filed files so the on-disk layout matches the current
-    bucketing config: groups in DATE_BUCKET_GROUPS get month/week folders,
-    everything else is flattened back into its category folder. Idempotent."""
+# Category folder path -> a category key using it (several keys can share one
+# path, e.g. Invoices and Receipts; any of them gives the same path + group).
+_LEAF_TO_KEY: dict[str, str] = {}
+for _k, _c in config.CATEGORIES.items():
+    _LEAF_TO_KEY.setdefault(_c["path"], _k)
+
+# Category folders left behind by older versions, mapped to their current key.
+_LEGACY_LEAF_ALIASES: dict[str, str] = {"Zip": "Archives"}
+
+
+def category_of_filed_item(item: Path, root: Path) -> str | None:
+    """Recover which category an already-filed item belongs to from where it
+    currently sits, rather than by re-reading its content. That is far faster
+    over a whole backlog and preserves the classification the original filing
+    made (including any content-based decision). Returns None if the location
+    doesn't map to a known category, in which case the caller leaves it alone.
+    """
+    parts = item.parent.relative_to(root).parts
+    # Drop date folders wherever they sit, so both layouts reduce to the leaf:
+    # "2026-08/Images/Photos" and "Images/Photos/2026-08" -> "Images/Photos".
+    leaf = "/".join(p for p in parts if not config.MANAGED_DATE_DIR_RE.match(p))
+    if leaf in _LEAF_TO_KEY:
+        return _LEAF_TO_KEY[leaf]
+    return _LEGACY_LEAF_ALIASES.get(leaf)
+
+
+def run_rebucket(folders: list[dict], dry_run: bool = False) -> None:
+    """Move already-filed items so the on-disk layout matches the current
+    LAYOUT and date_buckets config. Idempotent: a second run moves nothing."""
     import shutil
-    moved = 0
+    moved = skipped = 0
     for folder_cfg in folders:
         root = folder_cfg["path"]
-        buckets = folder_cfg.get("date_buckets", "none")
-        for rel in sorted({c["path"] for c in config.CATEGORIES.values()}):
-            leaf = root / rel
-            if not leaf.exists():
-                continue
-            group = next(c["group"] for c in config.CATEGORIES.values() if c["path"] == rel)
-            should_bucket = buckets != "none" and group in config.DATE_BUCKET_GROUPS
-            for item in list(_iter_managed_items(leaf)):
-                if should_bucket:
-                    ct = created_time(item)
-                    name = ct.strftime("%Y-%m") if buckets == "monthly" else ct.strftime("%Y-W%V")
-                    desired = leaf / name
-                else:
-                    desired = leaf
+        if not root.exists():
+            continue
+        for base in managed_roots(root):
+            if base.name == config.REVIEW_FOLDER_NAME:
+                continue  # cleanup staging area — not ours to reorganize
+            for item in list(_iter_managed_items(base)):
+                key = category_of_filed_item(item, root)
+                if key is None:
+                    log("SKIP", item.name, f"unrecognized folder {item.parent}, left in place")
+                    skipped += 1
+                    continue
+                desired = destination_dir(root, key, item, folder_cfg)
                 if item.parent == desired:
                     continue
+                src_rel = item.parent.relative_to(root)
+                dst_rel = desired.relative_to(root)
+                if dry_run:
+                    log("DRY-RUN", item.name, f"{src_rel}/ -> {dst_rel}/")
+                    moved += 1
+                    continue
+                # Keep the original "Date Added" so Finder doesn't show every
+                # migrated file as having arrived today.
                 original_added = macos_meta.get_date_added(item)
                 desired.mkdir(parents=True, exist_ok=True)
                 final = unique_destination(desired, item.name)
                 shutil.move(str(item), str(final))
                 if original_added:
                     macos_meta.set_date_added(final, original_added)
+                log("MOVED", item.name, f"{src_rel}/ -> {dst_rel}/")
                 moved += 1
-        _remove_empty_dirs(root)
-        print(f"[{root.name}] reorganized to match the month-folder scheme.")
-    print(f"Done: moved {moved} item(s).")
-    run_repair_dates(folders)  # fix Date Added on files + the month folders
+        if not dry_run:
+            _remove_empty_dirs(root)
+        verb = "would be reorganized" if dry_run else "reorganized"
+        print(f"[{root.name}] {verb} to match the {config.LAYOUT} layout.")
+    verb = "would move" if dry_run else "moved"
+    tail = f", skipped {skipped}." if skipped else "."
+    print(f"Done: {verb} {moved} item(s){tail}")
+    if not dry_run:
+        run_repair_dates(folders)  # fix Date Added on files + the date folders
 
 
 # ---------------------------------------------------------------------------
@@ -541,7 +610,13 @@ def run_once(raw_path: str) -> None:
         sys.exit(2)
     try:
         key = categorizer.categorize(path)
-        print(f"{path.name} -> {config.CATEGORIES[key]['path']}/  (category: {key})")
+        folder_cfg = next(
+            (f for f in config.WATCHED_DIRS if f["path"] == path.parent),
+            config.WATCHED_DIRS[0],
+        )
+        root = folder_cfg["path"]
+        rel = destination_dir(root, key, path, folder_cfg).relative_to(root)
+        print(f"{path.name} -> {rel}/  (category: {key})")
     except categorizer.ContentReadError as exc:
         print(f"{path.name} -> could not read content: {exc}")
 
@@ -555,7 +630,7 @@ def main() -> None:
     parser.add_argument("--empty-reviewed", action="store_true", help="Send aged _ToReview items to Trash (with --apply).")
     parser.add_argument("--restore", action="store_true", help="Move _ToReview items back to their folder.")
     parser.add_argument("--repair-dates", action="store_true", help="Reset filed files' Date Added to their real creation date (one-time fix).")
-    parser.add_argument("--rebucket", action="store_true", help="Reorganize filed files to match the month-folder scheme (Images bucketed, rest flat).")
+    parser.add_argument("--rebucket", action="store_true", help="Reorganize filed files to match the current LAYOUT (use with --dry-run to preview).")
     parser.add_argument("--apply", action="store_true", help="Actually perform cleanup actions (default is preview).")
     parser.add_argument("--target", default="all", help="downloads | desktop | all (default: all).")
     args = parser.parse_args()
@@ -578,7 +653,7 @@ def main() -> None:
         run_repair_dates(_targets(args.target))
         return
     if args.rebucket:
-        run_rebucket(_targets(args.target))
+        run_rebucket(_targets(args.target), dry_run=args.dry_run)
         return
     if args.sweep:
         run_sweep(args.target, dry_run=args.dry_run)

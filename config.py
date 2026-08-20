@@ -12,6 +12,7 @@ a True/False, or a name inside quotes.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 HOME = Path.home()
@@ -81,22 +82,48 @@ CATEGORIES: dict[str, dict[str, str]] = {
     "Videos":         {"path": "Videos",                         "group": "Videos"},
     "Audio":          {"path": "Audio",                          "group": "Audio"},
     "Installers":     {"path": "Installers",                     "group": "Installers"},
-    "Archives":       {"path": "Zip",                            "group": "Archives"},
+    "Archives":       {"path": "Archives",                       "group": "Archives"},
     "Misc":           {"path": "Misc",                           "group": "Misc"},
 }
 
-# Which category GROUPS get date (month/week) sub-folders. Empty = everything
-# stays flat in its category folder (simplest to browse and bulk-delete; find
-# files by name, sort the window by Date Created for date order). To bucket a
-# group by month, add it here, e.g. {"Images"}, then run `tidy --rebucket`.
+# ---------------------------------------------------------------------------
+# Layout
+# ---------------------------------------------------------------------------
+# How the two levels are nested:
+#
+#   "date-first"  ->  Downloads/2026-08/Documents/Invoices & Receipts/acme.pdf
+#   "type-first"  ->  Downloads/Documents/Invoices & Receipts/acme.pdf
+#
+# In "date-first" every file gets a date folder and DATE_BUCKET_GROUPS is
+# ignored; the granularity comes from each folder's `date_buckets` below.
+# After changing this, run `tidy --rebucket` to move already-filed files.
+LAYOUT: str = "date-first"
+
+# Which category GROUPS get date sub-folders *inside* their category folder.
+# Only consulted when LAYOUT is "type-first" — in "date-first" the date folder
+# is always the top level, for every type.
 DATE_BUCKET_GROUPS: set[str] = set()
 
-# Top-level folder names we create. The watcher ignores these so it never
-# reacts to its own moves.
-MANAGED_TOP_LEVEL: set[str] = {
-    "Documents", "Images", "Videos", "Audio", "Installers", "Zip", "Misc",
-    REVIEW_FOLDER_NAME,
+# The folder name each `date_buckets` granularity produces.
+DATE_BUCKET_FORMATS: dict[str, str] = {
+    "yearly":  "%Y",           # 2026
+    "monthly": "%Y-%m",        # 2026-08
+    "weekly":  "%Y-W%V",       # 2026-W34
+    "daily":   "%Y-%m-%d",     # 2026-08-20
 }
+
+# Top-level category folders created by "type-first" layout. Still listed so
+# the watcher ignores them and so `--rebucket` can find files left there by an
+# earlier layout ("Zip" is the pre-rename name of the Archives folder).
+MANAGED_TOP_LEVEL: set[str] = {
+    "Documents", "Images", "Videos", "Audio", "Installers", "Archives", "Zip",
+    "Misc", REVIEW_FOLDER_NAME,
+}
+
+# A top-level date folder created by "date-first" layout, in any of the
+# granularities above. Matching these is what stops the watcher from
+# re-processing its own moves, and lets `--rebucket` find bucketed files.
+MANAGED_DATE_DIR_RE = re.compile(r"^\d{4}(-\d{2}(-\d{2})?|-W\d{2})?$")
 
 # ---------------------------------------------------------------------------
 # Watched folders
@@ -106,7 +133,8 @@ MANAGED_TOP_LEVEL: set[str] = {
 #   move_delay          : {"mode": "none"}                  -> move as soon as stable
 #                         {"mode": "grace", "hours": N}     -> wait N hours after creation
 #                         {"mode": "next_day"}              -> only move files not created today
-#   date_buckets        : "none" | "monthly" | "weekly"    -> add e.g. /2026-06/ sub-folders
+#   date_buckets        : "none" | "yearly" | "monthly" | "weekly" | "daily"
+#                         -> granularity of the date folder (see LAYOUT above)
 #   categories          : None  -> organize everything
 #                         [..]  -> only these category keys or groups (e.g. ["Images"])
 #   ignore_recent_hours : never move anything modified within this many hours
@@ -118,14 +146,14 @@ WATCHED_DIRS: list[dict] = [
         # "download then immediately attach it somewhere" flow still finds it
         # loose in Downloads. After that it's filed automatically.
         "move_delay": {"mode": "grace", "minutes": 20},
-        "date_buckets": "monthly",          # only DATE_BUCKET_GROUPS (Images) actually bucket
+        "date_buckets": "monthly",          # Downloads/2026-08/<type>/
         "categories": None,                 # organize all file types
         "ignore_recent_hours": 0,
     },
     {
         "path": HOME / "Desktop",
         "move_delay": {"mode": "grace", "hours": DESKTOP_GRACE_HOURS},
-        "date_buckets": "monthly",          # Screenshots/2026-06/, Images/2026-06/
+        "date_buckets": "monthly",          # Desktop/2026-08/<type>/
         "categories": None,                 # organize all file types (folders never moved)
         "ignore_recent_hours": 0,
     },
